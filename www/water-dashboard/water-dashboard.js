@@ -34,6 +34,11 @@ const E = {
 };
 const WATCHED = Object.values(E);
 const METER = 'sensor.litres_today';
+// Air temperature at the two boards. They report every 5 seconds, so they are drawn on their own, not with the rest.
+const TEMPS = [
+  { e: 'sensor.water_well_temperature', online: E.pumpOnline, at: '#wellTemp', before: ' · ' },
+  { e: 'sensor.water_tank_temperature', online: E.tankOnline, at: '#tankTemp', before: '' },
+];
 const MIN = 60;
 
 const CONTROLS = [
@@ -301,6 +306,7 @@ button:focus-visible{outline:2px solid var(--blue);outline-offset:3px}
 .stat button+button{border-left:1px solid var(--line)}
 .stat button:focus-visible{outline-offset:-4px}
 .stat span{display:block;color:var(--sub);font-size:clamp(12px,1.8cqh,14px)}
+.stat span b{font-weight:500;color:var(--txt);white-space:nowrap}
 .stat strong{display:flex;align-items:center;gap:.5em;margin-top:.1em;font-weight:500;font-size:clamp(14.5px,2.4cqh,19px);line-height:1.2}
 .stat i{width:.5em;height:.5em;border-radius:50%;flex:none;background:var(--sub)}
 [data-s=ok] i{background:var(--green)}[data-s=run] i{background:var(--blue);animation:pulse 1.6s ease-in-out infinite}
@@ -354,6 +360,7 @@ select:focus-visible,.sw:focus-visible{outline:2px solid var(--blue);outline-off
 .pct tspan{font-size:40px;letter-spacing:0}
 .lit{font-size:21px;font-weight:500;text-anchor:middle}
 .dry text{fill:var(--txt);paint-order:stroke;stroke:var(--primary-background-color,#fff);stroke-width:7px;stroke-linejoin:round;stroke-opacity:.45}.wet text{fill:#fff}
+#tankTemp{fill:var(--txt)}
 .tick{stroke:var(--sub);stroke-width:1.5}
 .lbl{font-size:var(--lbl,14px);fill:var(--sub)}
 .pipe{stroke:var(--pipe);fill:none;stroke-linejoin:round}
@@ -441,6 +448,7 @@ const TEMPLATE = `<style>${STYLE}</style>
       <path id="outline" fill="none" stroke="var(--rim)" stroke-width="2"/>
       <path id="shine" fill="none" stroke="var(--shine)" stroke-width="7" stroke-linecap="round"/>
       <g id="ticks"></g>
+      <text class="lbl" y="35" id="tankTempLabel"><tspan x="22" dy=".88em">Tank</tspan><tspan x="22" dy="1.05em" id="tankTemp"></tspan></text>
       <g class="dry" clip-path="url(#cd)"><text class="pct" x="${CX}" y="262"></text><text class="lit" x="${CX}" y="298"></text></g>
       <g class="wet" clip-path="url(#cw)"><text class="pct" x="${CX}" y="262"></text><text class="lit" x="${CX}" y="298"></text></g>
     </svg>
@@ -452,7 +460,7 @@ const TEMPLATE = `<style>${STYLE}</style>
   </div>
   <div class="box stat">
     <button id="pump" data-e="${E.pump}"><span>Pump</span><strong><i></i><em style="font-style:normal"></em></strong></button>
-    <button id="well" data-e="${E.well}"><span>Well</span><strong><i></i><em style="font-style:normal"></em></strong></button>
+    <button id="well" data-e="${E.well}"><span>Well<b id="wellTemp"></b></span><strong><i></i><em style="font-style:normal"></em></strong></button>
     <button id="rec" data-e="${E.countdown}"><span>Well recovery</span><strong><em style="font-style:normal"></em></strong><div class="bar"><u></u></div></button>
   </div>
   <div class="box ctl" role="group" aria-label="Controls">${CONTROLS.map(({ e, label }) => (e.startsWith('input_select.')
@@ -561,7 +569,21 @@ export class WaterDashboardCard extends Base {
     if (WATCHED.some((id) => old.states[id] !== hass.states[id])) {
       this._append();
       this._render();
+    } else if (TEMPS.some(({ e }) => old.states[e] !== hass.states[e])) this._temps();
+  }
+
+  // Hidden while a board is offline, because Home Assistant keeps showing its last reading.
+  _temps() {
+    for (const { e, online, at, before } of TEMPS) {
+      const s = this._hass.states[e];
+      const on = this._hass.states[online];
+      const v = s && on && on.state === 'on' ? parseFloat(s.state) : NaN;
+      const t = Number.isFinite(v) ? `${before}${v.toFixed(1).replace('-', '−')} ${(s.attributes && s.attributes.unit_of_measurement) || '°C'}` : '';
+      const el = this.shadowRoot.querySelector(at);
+      if (el.textContent !== t) el.textContent = t;
     }
+    const label = this.shadowRoot.getElementById('tankTempLabel');
+    label.style.display = label.lastElementChild.textContent ? '' : 'none';
   }
 
   _theme() { this.toggleAttribute('dark', !!(this._hass.themes && this._hass.themes.darkMode)); }
@@ -707,6 +729,7 @@ export class WaterDashboardCard extends Base {
   _render() {
     if (!this._hass || !this.shadowRoot) return;
     this._controls();
+    this._temps();
     const $ = (q) => this.shadowRoot.querySelector(q);
     const text = (el, t) => { if (el.textContent !== t) el.textContent = t; };
     const g = this._geometry();
