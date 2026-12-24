@@ -1,0 +1,8 @@
+# New water dashboard (left pane: "Water"). The card itself is www/water-dashboard/water-dashboard.js
+title: Water
+views:
+  - title: Water
+    path: tank
+    type: panel
+    cards:
+      - type: custom:water-dashboard-card

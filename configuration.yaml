@@ -9,6 +9,21 @@ homeassistant:
   allowlist_external_dirs:
     - /config
 
+# Water dashboard in the left pane. The old one (Overview > Water System) is still managed from the UI.
+# loader.js always loads the newest water-dashboard.js, so changes to the card need no restart.
+frontend:
+  extra_module_url:
+    - /local/water-dashboard/loader.js
+
+lovelace:
+  dashboards:
+    water-dashboard:
+      mode: yaml
+      title: Water
+      icon: mdi:storage-tank
+      show_in_sidebar: true
+      filename: water-dashboard.yaml
+
 # Text to speech
 tts:
   - platform: google_translate
