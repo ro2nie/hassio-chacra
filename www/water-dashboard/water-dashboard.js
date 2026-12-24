@@ -4,6 +4,9 @@
  * The level only arrives in whole centimetres every 10 seconds while the pump runs and
  * every "reading interval" minutes when it does not. So "Using" is litres per reading interval (L/10min, L/20min...)
  * and "Filling" is litres per minute, worked out from the 10 second readings of the last few minutes.
+ *
+ * Litres used and filled come from the same readings for the last two days, which is all Home Assistant keeps of them.
+ * Before that they come from the hourly statistics of sensor.litres_today, which are kept for good (see rebuildLevels).
  */
 
 const E = {
@@ -30,7 +33,23 @@ const E = {
   volume: 'sensor.water_volume',
 };
 const WATCHED = Object.values(E);
+const METER = 'sensor.litres_today';
+// Air temperature at the two boards. They report every 5 seconds, so they are drawn on their own, not with the rest.
+const TEMPS = [
+  { e: 'sensor.water_well_temperature', online: E.pumpOnline, at: '#wellTemp', before: ' · ', name: 'Well' },
+  { e: 'sensor.water_tank_temperature', online: E.tankOnline, at: '#tankTemp', before: '', name: 'Tank' },
+];
 const MIN = 60;
+// Temperature graphs: how far back each range goes, and the averages it is drawn from. seconds is the length of one.
+const SPANS = {
+  Day: { days: 1, period: '5minute', seconds: 5 * MIN },
+  Week: { days: 7, period: 'hour', seconds: 3600 },
+  Month: { days: 30, period: 'hour', seconds: 3600 },
+  Year: { days: 365, period: 'day', seconds: 86400 },
+};
+// Home Assistant has kept temperature averages since this moment (see customize in configuration.yaml). For the two
+// days after it, the graphs also use the detailed readings from before, which are large and are gone after that.
+const KEPT_SINCE = Date.UTC(2026, 11, 24, 17) / 1000;
 
 const CONTROLS = [
   { e: E.intent, label: 'Refill the tank' },
@@ -119,6 +138,90 @@ export function computeFlow(g, levels, pumps, now, intervalMin = 10) {
   return { mode: down > 0 ? 'using' : 'idle', up: 0, down };
 }
 
+// What sensor.water_volume shows for a height in cm, including its cone formula. sensor.litres_today adds up its changes.
+export function sensorVolume(g, h) {
+  const R = g.radius;
+  let cm3 = Math.PI * R * R * Math.min(h, g.cylinder);
+  if (h > g.cylinder) {
+    const r = R - (h - g.cylinder) / Math.tan((g.angle * Math.PI) / 180);
+    cm3 += (Math.PI / 3) * (R * R + R + r + r * r) * (h - g.cylinder);
+  }
+  return Math.round(cm3 / 10) / 100;
+}
+
+// Rebuilds hourly water heights from the hourly statistics of sensor.litres_today, which are kept for good.
+// sums: [{t: end of the hour, v: running sum}], oldest first. h: the known height at the last one. Returns [{t, v}].
+// Every volume belongs to a whole centimetre, so a change says which heights are possible. After a Home Assistant
+// restart the volume sensor starts at a brim-full tank and drops to the real level, which the meter counts as use.
+// So this walks back through the hours and keeps the most plausible path for every height.
+export function rebuildLevels(g, sums, h) {
+  if (!sums.length) return [];
+  const max = Math.min(Math.round(g.height), Math.ceil(g.full) + 1);
+  const vol = Array.from({ length: max + 1 }, (_, i) => sensorVolume(g, i));
+  const brim = sensorVolume(g, g.height);
+  const nearest = (v) => {
+    let lo = 0;
+    let hi = max;
+    while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (vol[mid] <= v) lo = mid; else hi = mid; }
+    return v - vol[lo] < vol[hi] - v ? lo : hi;
+  };
+  let cost = vol.map((_, i) => Math.abs(i - h));
+  const back = [];
+  for (let k = sums.length - 1; k > 0; k--) {
+    const change = sums[k].v - sums[k - 1].v;
+    const next = new Array(max + 1).fill(Infinity);
+    const from = new Array(max + 1).fill(0);
+    const offer = (i, c, j) => { if (c < next[i]) { next[i] = c; from[i] = j; } };
+    for (let j = 0; j <= max; j++) {
+      if (cost[j] === Infinity) continue;
+      const before = vol[j] - change;
+      const i = nearest(before);
+      const miss = Math.abs(vol[i] - before);
+      offer(i, cost[j] + (miss < 0.08 ? 0 : 4 + miss / 5), j);
+      if (change > vol[max] - brim) continue;
+      // A restart. The level may also have changed unseen while Home Assistant was off.
+      const same = nearest(before - brim + vol[j]);
+      for (let n = 0; n <= max; n++) offer(n, cost[j] + 4 + Math.abs(n - same) / 10, j);
+    }
+    back.push(from);
+    cost = next;
+  }
+  let i = cost.indexOf(Math.min(...cost));
+  const out = [{ t: sums[0].t, v: i }];
+  for (let k = 1; k < sums.length; k++) { i = back[sums.length - 1 - k][i]; out.push({ t: sums[k].t, v: i }); }
+  return out;
+}
+
+// Splits a level history into water used and water filled: [{t, used, filled}] in litres. The level flickers by a
+// centimetre or two, so it only counts as turned around after 3 cm.
+export function waterMoves(g, levels) {
+  if (levels.length < 2) return [];
+  const turns = [0];
+  let dir = 0;
+  let ext = 0;
+  for (let i = 1; i < levels.length; i++) {
+    const d = levels[i].v - levels[ext].v;
+    if (dir === 0) { if (Math.abs(d) >= 3) { dir = Math.sign(d); ext = i; } } else if (d * dir > 0) ext = i;
+    else if (-d * dir >= 3) { turns.push(ext); dir = -dir; ext = i; }
+  }
+  turns.push(ext);
+  if (ext < levels.length - 1) turns.push(levels.length - 1);
+  const moves = [];
+  for (let k = 1; k < turns.length; k++) {
+    let at = levels[turns[k - 1]].v;
+    const up = levels[turns[k]].v > at;
+    if (k === turns.length - 1 && turns[k] !== ext && up) break; // the newest rise is still too small to be a refill
+    for (let i = turns[k - 1] + 1; i <= turns[k]; i++) {
+      const { t, v } = levels[i];
+      if (up ? v <= at : v >= at) continue;
+      const amount = Math.abs(litres(g, v) - litres(g, at));
+      moves.push({ t, used: up ? 0 : amount, filled: up ? amount : 0 });
+      at = v;
+    }
+  }
+  return moves;
+}
+
 // Level history as line segments of {t, v}. Home Assistant only records changes, so a value holds until one reading
 // interval before the next one. A gap of more than 45 minutes without data breaks the line.
 export function levelSegments(points, from, now, intervalMin = 10) {
@@ -145,6 +248,23 @@ export function levelSegments(points, from, now, intervalMin = 10) {
   }).filter((g) => g.length > 1);
 }
 
+// Averages readings [{t, v}] into slots of the given length: [{t: middle of the slot, v}], oldest first.
+export function averages(points, seconds) {
+  const out = [];
+  let slot = null;
+  let sum = 0;
+  let n = 0;
+  const close = () => { if (n) out.push({ t: (slot + 0.5) * seconds, v: sum / n }); };
+  for (const p of points) {
+    const k = Math.floor(p.t / seconds);
+    if (k !== slot) { close(); slot = k; sum = 0; n = 0; }
+    sum += p.v;
+    n++;
+  }
+  close();
+  return out;
+}
+
 export function duration(min) {
   const m = Math.max(0, Math.round(min));
   if (m < 60) return `${m} min`;
@@ -152,6 +272,7 @@ export function duration(min) {
 }
 
 const fmt = (n) => Math.round(n).toLocaleString('en-US');
+const fmtTotal = (n) => (n === null ? '–' : `${fmt(n < 1000 ? n : Math.round(n / 10) * 10)} L`);
 const fmtRate = (n) => (n === null ? '–' : n === 0 ? '0' : n < 10 ? n.toFixed(1) : String(Math.round(n)));
 
 /* ---------- Drawing ---------- */
@@ -177,8 +298,8 @@ const STYLE = `
   font-family:var(--ha-font-family-body,var(--paper-font-body1_-_font-family,Roboto,system-ui,sans-serif));-webkit-font-smoothing:antialiased}
 .root.below{justify-content:flex-start}
 .grid{width:100%;height:var(--gh,100%);flex:none;max-width:1240px;margin:0 auto;display:grid;gap:clamp(6px,1.6cqh,14px);padding:clamp(6px,1.6cqh,16px) clamp(10px,2cqw,24px);
-  grid-template:"tank head" auto "tank flow" minmax(0,1fr) "tank stat" auto "tank ctl" auto / minmax(0,.72fr) minmax(0,1fr)}
-.head{grid-area:head;min-width:0}
+  grid-template:"tank head" minmax(min-content,1fr) "tank flow" auto "tank stat" auto "tank ctl" auto / minmax(0,.72fr) minmax(0,1fr)}
+.head{grid-area:head;min-width:0;align-self:center}
 .head h1{margin:0;font-size:clamp(18px,min(4.4cqh,3cqw),34px);line-height:1.15;font-weight:500;letter-spacing:-.02em;text-wrap:balance}
 .head p{margin:.15em 0 0;color:var(--sub);font-size:clamp(13px,2.1cqh,17px);line-height:1.3}
 .head[data-tone=warn] h1{color:var(--amber)}.head[data-tone=bad] h1{color:var(--red)}
@@ -188,12 +309,16 @@ button:focus-visible{outline:2px solid var(--blue);outline-offset:3px}
 .tank svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
 .flow{grid-area:flow;display:grid;grid-template-columns:1fr 1fr;gap:inherit;min-height:0}
 .box{background:var(--card);border-radius:clamp(14px,2.4cqh,20px);border:1px solid var(--line);min-width:0;min-height:0}
-.rate{display:flex;flex-direction:column;justify-content:space-between;gap:2px;padding:clamp(7px,2cqh,18px) clamp(12px,1.6cqw,20px);overflow:hidden;transition:border-color .5s}
+.rate{display:flex;flex-direction:column;gap:clamp(5px,1.2cqh,10px);padding:clamp(7px,1.3cqh,13px) clamp(10px,1.4cqw,18px);overflow:hidden;transition:border-color .5s}
+.now{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
+.sums{display:flex;justify-content:space-between;gap:6px;padding-top:clamp(5px,1.1cqh,9px);border-top:1px solid var(--line);white-space:nowrap}
+.sums span{display:block;color:var(--sub);font-size:clamp(11px,min(1.7cqh,3cqw),14px);line-height:1.25}
+.sums strong{display:block;font-weight:500;font-size:clamp(12px,min(2.2cqh,3.4cqw),18px);line-height:1.25;font-variant-numeric:tabular-nums}
 .rate .top{display:flex;align-items:center;gap:9px;font-size:clamp(14px,2.1cqh,17px);font-weight:500;color:var(--sub)}
-.arrow{width:clamp(24px,4.8cqh,38px);height:clamp(24px,4.8cqh,38px);flex:none;border-radius:50%;display:grid;place-items:center;overflow:hidden;
+.arrow{width:clamp(22px,3.6cqh,30px);height:clamp(22px,3.6cqh,30px);flex:none;border-radius:50%;display:grid;place-items:center;overflow:hidden;
   color:var(--sub);background:color-mix(in srgb,var(--sub) 13%,transparent);transition:background .5s,color .5s}
 .arrow svg{width:56%;height:56%}
-.num{font-size:clamp(30px,min(11.5cqh,7cqw),88px);line-height:1;font-weight:300;letter-spacing:-.045em;font-variant-numeric:tabular-nums;color:var(--sub);transition:color .5s}
+.num{font-size:clamp(26px,min(5.6cqh,3.6cqw),46px);line-height:1;font-weight:300;letter-spacing:-.045em;font-variant-numeric:tabular-nums;color:var(--sub);transition:color .5s}
 .amount{display:flex;align-items:baseline;gap:.5em}
 .unit{font-size:clamp(13px,2.2cqh,18px);color:var(--sub);white-space:nowrap}
 .unit b{font-weight:500;color:var(--txt)}
@@ -208,6 +333,7 @@ button:focus-visible{outline:2px solid var(--blue);outline-offset:3px}
 .stat button+button{border-left:1px solid var(--line)}
 .stat button:focus-visible{outline-offset:-4px}
 .stat span{display:block;color:var(--sub);font-size:clamp(12px,1.8cqh,14px)}
+.stat span b{font-weight:500;color:var(--txt);white-space:nowrap}
 .stat strong{display:flex;align-items:center;gap:.5em;margin-top:.1em;font-weight:500;font-size:clamp(14.5px,2.4cqh,19px);line-height:1.2}
 .stat i{width:.5em;height:.5em;border-radius:50%;flex:none;background:var(--sub)}
 [data-s=ok] i{background:var(--green)}[data-s=run] i{background:var(--blue);animation:pulse 1.6s ease-in-out infinite}
@@ -233,8 +359,8 @@ option{color:var(--txt);background:var(--card)}
 select:focus-visible,.sw:focus-visible{outline:2px solid var(--blue);outline-offset:-3px}
 .busy{opacity:.55}:disabled{opacity:.4;cursor:default}
 
-.hist{flex:none;width:100%;height:var(--ch,130px);max-width:1240px;margin:0 auto;padding:0 clamp(10px,2cqw,24px) clamp(8px,1.4cqh,14px)}
-.hist .box{height:100%;display:flex;flex-direction:column;padding:8px 14px 6px}
+.hist{flex:none;width:100%;height:calc(var(--ch,130px)*var(--rows,2));display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-auto-rows:minmax(0,1fr);gap:clamp(6px,1.6cqh,14px);max-width:1240px;margin:0 auto;padding:0 clamp(10px,2cqw,24px) clamp(8px,1.4cqh,14px)}
+.hist .box{min-height:0;display:flex;flex-direction:column;padding:8px 14px 6px}
 .hbar{display:flex;align-items:center;gap:12px;font-size:13px;color:var(--sub);white-space:nowrap}
 .hbar .name{font-size:14px;font-weight:500}
 .hbar .read{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
@@ -252,8 +378,13 @@ select:focus-visible,.sw:focus-visible{outline:2px solid var(--blue);outline-off
 .new .ln{stroke-dasharray:1;animation:draw 1.4s cubic-bezier(.4,0,.2,1)}
 .new .ar{animation:fade 1.6s ease-in}
 .dot{fill:var(--blue);stroke:var(--card);stroke-width:2}
+.tmp .ln{stroke:var(--green)}.tmp .dot{fill:var(--green)}.narrow .name span{display:none}.narrow .seg button{padding:0 6px}
 .cross{stroke:var(--sub);stroke-width:1}
 .none{font-size:13px;fill:var(--sub);text-anchor:middle}
+.br{fill:var(--amber)}.br.part{fill-opacity:.35;stroke:var(--amber);stroke-dasharray:3 3}
+.pick1 .br{opacity:.4}.pick1 .br.at{opacity:1}
+.new .br{transform-box:fill-box;transform-origin:bottom;animation:grow .7s cubic-bezier(.2,.7,.2,1) backwards}
+@keyframes grow{from{transform:scaleY(0)}}
 @keyframes draw{from{stroke-dashoffset:1}to{stroke-dashoffset:0}}
 @keyframes fade{from{opacity:0}}
 
@@ -261,6 +392,7 @@ select:focus-visible,.sw:focus-visible{outline:2px solid var(--blue);outline-off
 .pct tspan{font-size:40px;letter-spacing:0}
 .lit{font-size:21px;font-weight:500;text-anchor:middle}
 .dry text{fill:var(--txt);paint-order:stroke;stroke:var(--primary-background-color,#fff);stroke-width:7px;stroke-linejoin:round;stroke-opacity:.45}.wet text{fill:#fff}
+#tankTemp{fill:var(--txt)}
 .tick{stroke:var(--sub);stroke-width:1.5}
 .lbl{font-size:var(--lbl,14px);fill:var(--sub)}
 .pipe{stroke:var(--pipe);fill:none;stroke-linejoin:round}
@@ -287,26 +419,32 @@ select:focus-visible,.sw:focus-visible{outline:2px solid var(--blue);outline-off
 @keyframes drop{0%{transform:translateY(0);opacity:1}100%{transform:translateY(30px);opacity:0}}
 
 @container (orientation:portrait){
-  .hist{max-width:680px;padding-inline:clamp(10px,3cqw,24px)}
+  .hist .box:not(.tmp){grid-column:span 2}
+  .hist{gap:clamp(6px,1cqh,12px);max-width:680px;padding-inline:clamp(10px,3cqw,24px)}
   .grid{max-width:680px;grid-template:"head" auto "tank" minmax(0,1fr) "flow" auto "stat" auto "ctl" auto / minmax(0,1fr);padding:clamp(6px,1.1cqh,16px) clamp(10px,3cqw,24px);gap:clamp(6px,1cqh,12px)}
   .head{text-align:center}.head h1{font-size:clamp(18px,2.9cqh,32px)}.head p{font-size:clamp(13px,1.8cqh,17px)}
-  .rate{padding:clamp(6px,1.1cqh,16px) clamp(12px,3.4cqw,22px)}
-  .num{font-size:clamp(28px,5cqh,68px)}
+  .rate{padding:clamp(6px,1cqh,13px) clamp(10px,2.8cqw,20px)}
+  .num{font-size:clamp(26px,3.8cqh,46px)}
   .row{min-height:clamp(44px,6cqh,58px)}
 }
-@container (max-width:560px) and (orientation:portrait){.ctl{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@container (max-width:560px) and (orientation:portrait){.ctl{grid-template-columns:repeat(2,minmax(0,1fr))}.hist .box{grid-column:span 2}}
 @container (orientation:landscape) and (max-width:1040px){.grid{grid-template-columns:minmax(0,.62fr) minmax(0,1fr)}}
 @container (orientation:landscape) and (max-height:460px){
-  .rate{flex-direction:row;align-items:center}.num{font-size:clamp(26px,10cqh,44px)}
+  .rate{padding:4px 10px;gap:3px}.num{font-size:24px}.sums{padding-top:3px}.sums>div{display:flex;flex-direction:column}
   .row{padding:3px 10px;min-height:42px}.row.sel label{font-size:11.5px}.row label{font-size:13px}
 }
 @container (orientation:landscape) and (max-width:720px){.ctl{grid-template-columns:repeat(3,minmax(0,1fr))}.row:first-child{grid-column:span 3}.row{min-height:38px}.sw{height:38px}}
-@container (max-height:800px) and (orientation:portrait) and (max-width:560px){.rate{flex-direction:row;align-items:center}.arrow{width:22px;height:22px}.rate .top{gap:6px;font-size:13.5px}.unit{font-size:12px}.amount{gap:.3em}.rate{padding-inline:10px}}
+@container (max-height:800px) and (orientation:portrait) and (max-width:560px){.arrow{width:22px;height:22px}.rate .top{gap:6px;font-size:13.5px}.unit{font-size:12px}.amount{gap:.3em}}
+@container (max-width:900px){.seg button{padding:0 9px}.hist .box{padding-inline:10px}.hbar{gap:8px}}
+@container (max-width:700px){.seg button{padding:0 7px}}
 @media (prefers-reduced-motion:reduce){*,*::before{animation:none!important;transition:none!important}.sink,.bub,.drop{opacity:0}.rip{opacity:.4}}
 `;
 
 const ARROW = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v16M5 13l7 7 7-7"/></svg>';
 const ARROW_UP = ARROW.replace('M12 4v16M5 13l7 7 7-7', 'M12 20V4M5 11l7-7 7 7');
+
+const RANGES = ['Day', 'Week', 'Month', 'Year'];
+const SUMS = `<div class="sums"><div><span>Today</span><strong>–</strong></div><div><span>7 days</span><strong>–</strong></div><div><span>30 days</span><strong>–</strong></div></div>`;
 
 const TEMPLATE = `<style>${STYLE}</style>
 <div class="root"><div class="grid">
@@ -346,18 +484,19 @@ const TEMPLATE = `<style>${STYLE}</style>
       <path id="outline" fill="none" stroke="var(--rim)" stroke-width="2"/>
       <path id="shine" fill="none" stroke="var(--shine)" stroke-width="7" stroke-linecap="round"/>
       <g id="ticks"></g>
+      <text class="lbl" y="35" id="tankTempLabel"><tspan x="22" dy=".88em">Tank</tspan><tspan x="22" dy="1.05em" id="tankTemp"></tspan></text>
       <g class="dry" clip-path="url(#cd)"><text class="pct" x="${CX}" y="262"></text><text class="lit" x="${CX}" y="298"></text></g>
       <g class="wet" clip-path="url(#cw)"><text class="pct" x="${CX}" y="262"></text><text class="lit" x="${CX}" y="298"></text></g>
     </svg>
   </button>
   <div class="head" role="status"><h1></h1><p></p></div>
   <div class="flow">
-    <button class="box rate down" data-e="${E.volume}"><div class="top"><div class="arrow">${ARROW}</div>Using</div><div class="amount"><div class="num"></div><div class="unit"></div></div></button>
-    <button class="box rate up" data-e="${E.volume}"><div class="top"><div class="arrow">${ARROW_UP}</div>Filling</div><div class="amount"><div class="num"></div><div class="unit"></div></div></button>
+    <button class="box rate down" data-e="${E.volume}"><div class="now"><div class="top"><div class="arrow">${ARROW}</div>Using</div><div class="amount"><div class="num"></div><div class="unit"></div></div></div>${SUMS}</button>
+    <button class="box rate up" data-e="${E.volume}"><div class="now"><div class="top"><div class="arrow">${ARROW_UP}</div>Filling</div><div class="amount"><div class="num"></div><div class="unit"></div></div></div>${SUMS}</button>
   </div>
   <div class="box stat">
     <button id="pump" data-e="${E.pump}"><span>Pump</span><strong><i></i><em style="font-style:normal"></em></strong></button>
-    <button id="well" data-e="${E.well}"><span>Well</span><strong><i></i><em style="font-style:normal"></em></strong></button>
+    <button id="well" data-e="${E.well}"><span>Well<b id="wellTemp"></b></span><strong><i></i><em style="font-style:normal"></em></strong></button>
     <button id="rec" data-e="${E.countdown}"><span>Well recovery</span><strong><em style="font-style:normal"></em></strong><div class="bar"><u></u></div></button>
   </div>
   <div class="box ctl" role="group" aria-label="Controls">${CONTROLS.map(({ e, label }) => (e.startsWith('input_select.')
@@ -368,7 +507,15 @@ const TEMPLATE = `<style>${STYLE}</style>
   <div class="hbar"><button class="name" data-e="${E.percentage}">Level</button><span class="read"></span>
     <div class="seg" role="group" aria-label="Time range"><button data-h="24" aria-pressed="true">24 h</button><button data-h="48" aria-pressed="false">2 days</button></div></div>
   <div class="plot" tabindex="0" role="img"><svg></svg></div>
-</div></div></div>`;
+</div><div class="box">
+  <div class="hbar"><button class="name" data-e="${E.volume}">Used</button><span class="read" id="useRead"></span>
+    <div class="seg" role="group" aria-label="Period">${RANGES.map((n) => `<button data-r="${n}" aria-pressed="${n === 'Week'}">${n}</button>`).join('')}</div></div>
+  <div class="plot" id="usePlot" tabindex="0" role="img"><svg></svg></div>
+</div>${TEMPS.map(({ e, name }) => `<div class="box tmp">
+  <div class="hbar"><button class="name" data-e="${e}">${name}<span>&nbsp;temp</span></button><span class="read"></span>
+    <div class="seg" role="group" aria-label="Period">${RANGES.map((n) => `<button data-c="${n}" aria-pressed="${n === 'Day'}">${n}</button>`).join('')}</div></div>
+  <div class="plot" tabindex="0" role="img"><svg></svg></div>
+</div>`).join('')}</div></div>`;
 
 const Base = typeof HTMLElement === 'undefined' ? class {} : HTMLElement;
 
@@ -388,9 +535,9 @@ export class WaterDashboardCard extends Base {
       for (const sw of this.shadowRoot.querySelectorAll('.sw')) sw.addEventListener('click', () => this._set(sw.id, sw.getAttribute('aria-checked') === 'true' ? 'off' : 'on'));
       this._pending = {};
       this._hours = 24;
-      for (const b of this.shadowRoot.querySelectorAll('.seg button')) b.addEventListener('click', () => {
+      for (const b of this.shadowRoot.querySelectorAll('[data-h]')) b.addEventListener('click', () => {
         this._hours = Number(b.dataset.h);
-        for (const o of this.shadowRoot.querySelectorAll('.seg button')) o.setAttribute('aria-pressed', String(o === b));
+        for (const o of this.shadowRoot.querySelectorAll('[data-h]')) o.setAttribute('aria-pressed', String(o === b));
         this._hover = null;
         this._chart(true);
       });
@@ -411,6 +558,55 @@ export class WaterDashboardCard extends Base {
       });
       this._levels = [];
       this._pumps = [];
+      this._range = 'Week';
+      for (const b of this.shadowRoot.querySelectorAll('[data-r]')) b.addEventListener('click', () => {
+        this._range = b.dataset.r;
+        for (const o of this.shadowRoot.querySelectorAll('[data-r]')) o.setAttribute('aria-pressed', String(o === b));
+        this._bar = null;
+        this._loadMeter();
+        this._bars(true);
+      });
+      const bars = this.shadowRoot.getElementById('usePlot');
+      this._averages = {};
+      this._panels = [...this.shadowRoot.querySelectorAll('.tmp')].map((box, i) => {
+        const panel = { ...TEMPS[i], box, plot: box.querySelector('.plot'), range: 'Day', hover: null };
+        const move = (x) => { panel.hover = x; this._pickTemp(panel); };
+        for (const b of box.querySelectorAll('[data-c]')) b.addEventListener('click', () => {
+          panel.range = b.dataset.c;
+          for (const o of box.querySelectorAll('[data-c]')) o.setAttribute('aria-pressed', String(o === b));
+          panel.hover = null;
+          this._loadTemps();
+          this._line(panel, true);
+        });
+        const aim = (ev) => move(ev.clientX - panel.plot.getBoundingClientRect().left);
+        panel.plot.addEventListener('pointermove', aim);
+        panel.plot.addEventListener('pointerdown', aim);
+        panel.plot.addEventListener('pointerleave', (ev) => { if (ev.pointerType !== 'touch') move(null); });
+        panel.plot.addEventListener('blur', () => move(null));
+        panel.plot.addEventListener('keydown', (ev) => {
+          const step = { ArrowLeft: -8, ArrowRight: 8 }[ev.key];
+          if (!step || !panel.view) return;
+          ev.preventDefault();
+          move(Math.max(panel.view.x0, Math.min(panel.view.x1, (panel.hover ?? panel.view.x1) + step)));
+        });
+        return panel;
+      });
+      const pick = (i) => { if (this._bar !== i) { this._bar = i; this._pickBar(); } };
+      const aim = (ev) => {
+        const v = this._barView;
+        if (v) pick(Math.max(0, Math.min(v.last, Math.floor((ev.clientX - bars.getBoundingClientRect().left - v.x0) / v.slot))));
+      };
+      bars.addEventListener('pointermove', aim);
+      bars.addEventListener('pointerdown', aim);
+      // After a tap the bar stays selected, so its value can be read.
+      bars.addEventListener('pointerleave', (ev) => { if (ev.pointerType !== 'touch') pick(null); });
+      bars.addEventListener('blur', () => pick(null));
+      bars.addEventListener('keydown', (ev) => {
+        const step = { ArrowLeft: -1, ArrowRight: 1 }[ev.key];
+        if (!step || !this._barView) return;
+        ev.preventDefault();
+        pick(Math.max(0, Math.min(this._barView.last, (this._bar ?? this._barView.last + 1) + step)));
+      });
     }
     this._fit = () => {
       // Position on an unscrolled page, whichever element does the scrolling.
@@ -421,19 +617,25 @@ export class WaterDashboardCard extends Base {
       const full = Math.max(300, window.innerHeight - top);
       const space = full - (parseFloat(getComputedStyle(root).paddingBottom) || 0);
       const portrait = full >= this.clientWidth;
-      const chart = Math.round(portrait ? Math.max(118, Math.min(180, space * 0.16)) : Math.max(128, Math.min(200, space * 0.21)));
-      // The graph shares the screen when there is room. On small phones it goes just below.
-      const below = space - chart < (portrait ? 560 : 400);
-      const rest = below ? space : space - chart;
-      root.classList.toggle('below', below);
+      const chart = Math.round(portrait ? Math.max(118, Math.min(180, space * 0.16)) : Math.max(112, Math.min(200, space * 0.185)));
+      // Rows of graphs share the screen when there is room. The others go just below, on phones all of them, so the tank stays big.
+      // Two by two. On upright screens the first two are full width, and on phones all four.
+      const rows = !portrait ? 2 : this.clientWidth > 560 ? 3 : 4;
+      let shown = rows === 4 ? 0 : rows;
+      while (shown > 0 && space - shown * chart < (!portrait ? 400 : this.clientWidth > 560 ? 720 : 560)) shown--;
+      const rest = space - shown * chart;
+      root.classList.toggle('below', shown < rows);
       this.style.setProperty('--h', `${full}px`);
       this.style.setProperty('--ch', `${chart}px`);
+      this.style.setProperty('--rows', rows);
       this.style.setProperty('--gh', `${Math.floor(portrait ? rest : Math.min(rest, Math.max(440, space * 0.62)))}px`);
-      this.style.setProperty('--below', below ? `${chart}px` : '0px');
+      this.style.setProperty('--below', `${(rows - shown) * chart}px`);
       // Keep the tank's small labels at a readable size, however small the drawing gets.
       const tank = this.shadowRoot.querySelector('.tank');
       const scale = Math.min(tank.clientWidth / 392, tank.clientHeight / 408) || 1;
       this._chart();
+      this._bars();
+      for (const p of this._panels) this._line(p);
       this.style.setProperty('--lbl', `${Math.max(14, Math.min(22, 11.5 / scale))}px`);
     };
     this._onVisible = () => { if (!document.hidden) { this._fit(); this._load(); } };
@@ -466,7 +668,21 @@ export class WaterDashboardCard extends Base {
     if (WATCHED.some((id) => old.states[id] !== hass.states[id])) {
       this._append();
       this._render();
+    } else if (TEMPS.some(({ e }) => old.states[e] !== hass.states[e])) this._temps();
+  }
+
+  // Hidden while a board is offline, because Home Assistant keeps showing its last reading.
+  _temps() {
+    for (const { e, online, at, before } of TEMPS) {
+      const s = this._hass.states[e];
+      const on = this._hass.states[online];
+      const v = s && on && on.state === 'on' ? parseFloat(s.state) : NaN;
+      const t = Number.isFinite(v) ? `${before}${v.toFixed(1).replace('-', '−')} ${(s.attributes && s.attributes.unit_of_measurement) || '°C'}` : '';
+      const el = this.shadowRoot.querySelector(at);
+      if (el.textContent !== t) el.textContent = t;
     }
+    const label = this.shadowRoot.getElementById('tankTempLabel');
+    label.style.display = label.lastElementChild.textContent ? '' : 'none';
   }
 
   _theme() { this.toggleAttribute('dark', !!(this._hass.themes && this._hass.themes.darkMode)); }
@@ -512,6 +728,319 @@ export class WaterDashboardCard extends Base {
     this._loading = false;
     this._append();
     this._render();
+    this._loadMeter();
+    this._loadTemps();
+  }
+
+  // Hourly statistics for everything older than two days. They only change once an hour, and a whole year is only
+  // fetched when the year is on show.
+  async _loadMeter() {
+    if (!this._hass) return;
+    const now = Date.now() / 1000;
+    const hour = Math.floor(now / 3600) * 3600;
+    const from = this._range === 'Year' ? this._periods('Year', now)[0].from - 3600 : hour - 31 * 86400;
+    if (this._meterLoading || (this._meterHour === hour && this._meter.from <= from)) return;
+    this._meterLoading = true;
+    this._meterFailed = false;
+    // The readings of the last two days take over here. The margin keeps this inside them until the next hour.
+    const joint = hour - 46 * 3600;
+    try {
+      const res = await this._hass.callWS({
+        type: 'recorder/statistics_during_period', statistic_ids: [METER], period: 'hour', types: ['sum'],
+        start_time: new Date(from * 1000).toISOString(), end_time: new Date(joint * 1000).toISOString(),
+      });
+      const rows = (res[METER] || []).filter((p) => Number.isFinite(p.sum)).map((p) => ({ t: p.start / 1000 + 3599, v: p.sum }));
+      this._meter = { joint, rows, from };
+      this._meterHour = hour;
+    } catch (err) {
+      this._meterFailed = true;
+      console.warn('water-dashboard: could not read statistics', err);
+    }
+    this._meterLoading = false;
+    this._rebuilt = null;
+    this._render();
+    // The year may have been chosen while the shorter period was loading.
+    if (!this._meterFailed && this._range === 'Year') this._loadMeter();
+  }
+
+  // Date and time where the tank is, wherever the dashboard is opened.
+  _local(t) {
+    this._clock = this._clock || new Intl.DateTimeFormat('en-GB', { day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric', hourCycle: 'h23', timeZone: this._hass.config && this._hass.config.time_zone });
+    return Object.fromEntries(this._clock.formatToParts(t * 1000).map((p) => [p.type, Number(p.value)]));
+  }
+
+  _midnight(t) {
+    const into = (x) => { const c = this._local(x); return c.hour * 3600 + c.minute * 60 + c.second; };
+    const m = Math.floor(t) - into(t);
+    const off = into(m); // not 0 on the day the clocks change
+    return m - off + (off > 43200 ? 86400 : 0);
+  }
+
+  // The bars of a range, oldest first: [{from, to}] in seconds. All of them end with today.
+  _periods(range, now) {
+    const today = this._midnight(now);
+    const noon = 12 * 3600; // stepping by noons keeps clock changes from skipping a day
+    const starts = [];
+    if (range === 'Day') for (let i = 0; i <= 24; i++) starts.push(today + i * 3600);
+    else if (range === 'Year') {
+      let first = this._midnight(today + noon - (this._local(now).day - 1) * 86400);
+      starts.push(this._midnight(first + 32 * 86400));
+      starts[0] = this._midnight(starts[0] + noon - (this._local(starts[0] + noon).day - 1) * 86400);
+      for (let i = 0; i < 12; i++) {
+        starts.unshift(first);
+        const before = first - noon;
+        first = this._midnight(before - (this._local(before).day - 1) * 86400);
+      }
+    } else for (let i = range === 'Week' ? 6 : 29; i >= -1; i--) starts.push(this._midnight(today + noon - i * 86400));
+    return starts.slice(0, -1).map((from, i) => ({ from, to: starts[i + 1] }));
+  }
+
+  // All the water used and filled that is known about, as moves from waterMoves, and since when.
+  _history(g, heights) {
+    let levels = heights;
+    const key = JSON.stringify(g);
+    if (this._meter && this._meter.rows.length && heights.length) {
+      const { joint, rows } = this._meter;
+      const older = heights.filter((p) => p.t <= joint);
+      const at = (older.length ? older[older.length - 1] : heights[0]).v;
+      if (!this._rebuilt || this._rebuilt.key !== key) this._rebuilt = { key, levels: rebuildLevels(g, rows, at) };
+      levels = [...this._rebuilt.levels, { t: joint, v: at }, ...heights.filter((p) => p.t > joint)];
+    }
+    return { moves: waterMoves(g, levels), since: levels.length ? levels[0].t : Infinity };
+  }
+
+  // Litres used and filled today and in the last 7 and 30 days, today included. null = not known.
+  _totals({ moves, since }, now) {
+    return ['Day', 'Week', 'Month'].map((range, i) => {
+      const start = this._periods(range, now)[0].from;
+      // Show nothing rather than a sum for only part of the period.
+      if (since === Infinity || (i > 0 && since > start + 6 * 3600)) return null;
+      return moves.reduce((sum, m) => (m.t >= start ? { used: sum.used + m.used, filled: sum.filled + m.filled } : sum), { used: 0, filled: 0 });
+    });
+  }
+
+  // Litres used as bars: hours of today, the last 7 or 30 days, or the last 12 months.
+  _bars(animate = false) {
+    if (!this._hass || !this.shadowRoot || !this._past) return;
+    const plot = this.shadowRoot.getElementById('usePlot');
+    const svg = plot.querySelector('svg');
+    const W = plot.clientWidth;
+    const H = plot.clientHeight;
+    if (W < 50 || H < 30) return;
+    const now = Date.now() / 1000;
+    const range = this._range;
+    const periods = this._periods(range, now);
+    const { moves, since } = this._past;
+    const ready = range === 'Day' ? since !== Infinity : this._meter && this._meter.from <= periods[0].from;
+    if (!ready) {
+      this._barView = null;
+      svg.innerHTML = `<text class="none" x="${W / 2}" y="${H / 2}">${this._meterFailed || this._historyFailed ? 'Could not load the history' : 'Loading'}</text>`;
+      this._pickBar();
+      return;
+    }
+    const readings = this._meter && this._meter.rows.length ? this._meter.joint : since;
+    for (const p of periods) { p.used = 0; p.known = Math.max(0, Math.min(p.to, now) - Math.max(p.from, readings)); }
+    const add = (list, each) => {
+      let i = 0;
+      for (const x of list) {
+        while (i < periods.length && x.t >= periods[i].to) i++;
+        if (i === periods.length) break;
+        if (x.t >= periods[i].from) each(periods[i], x);
+      }
+    };
+    add(moves, (p, m) => { p.used += m.used; });
+    if (this._meter) add(this._meter.rows, (p) => { p.known += 3600; });
+    for (const p of periods) p.part = p.from < now && p.known < 0.9 * (Math.min(p.to, now) - p.from) - 3600;
+    const last = periods.filter((p) => p.from <= now).length - 1;
+    const total = periods.reduce((sum, p) => sum + p.used, 0);
+
+    const x0 = 42;
+    const x1 = W - 4;
+    const y0 = 6;
+    const y1 = H - 17;
+    const top = Math.max(10, ...periods.map((p) => p.used));
+    const lines = Math.max(1, Math.min(4, Math.floor((y1 - y0) / 24)));
+    let step = 1;
+    for (let k = 0; step * lines < top; k++) step = [1, 2, 5][k % 3] * 10 ** Math.floor(k / 3);
+    const max = Math.ceil(top / step) * step;
+    const slot = (x1 - x0) / periods.length;
+    const width = Math.min(28, Math.max(2, slot - Math.max(2, slot * 0.25)));
+    const Y = (v) => y1 - (v / max) * (y1 - y0);
+    let grid = '';
+    for (let v = 0; v <= max; v += step) grid += `<path class="gl" d="M${x0} ${Y(v)}H${x1}"/><text class="ax" text-anchor="end" x="${x0 - 6}" y="${Y(v) + 4}">${fmt(v)}</text>`;
+    const every = [1, 2, 3, 4, 5, 6, 12].find((n) => slot * n >= (range === 'Day' ? 38 : range === 'Month' ? 24 : 30)) || 12;
+    let shapes = '';
+    let labels = '';
+    periods.forEach((p, i) => {
+      const mid = x0 + slot * (i + 0.5);
+      if (range === 'Day' ? i % every === 0 : (periods.length - 1 - i) % every === 0) labels += `<text class="ax" text-anchor="middle" x="${mid.toFixed(1)}" y="${H - 2}">${this._barName(p, range, true)}</text>`;
+      if (p.used <= 0) return;
+      const y = Math.min(Y(p.used), y1 - 1);
+      const r = Math.min(4, width / 2, y1 - y);
+      const [a, b] = [mid - width / 2, mid + width / 2];
+      shapes += `<path class="br${p.part ? ' part' : ''}" data-i="${i}" d="M${a.toFixed(1)} ${y1}V${(y + r).toFixed(1)}Q${a.toFixed(1)} ${y.toFixed(1)} ${(a + r).toFixed(1)} ${y.toFixed(1)}H${(b - r).toFixed(1)}Q${b.toFixed(1)} ${y.toFixed(1)} ${b.toFixed(1)} ${(y + r).toFixed(1)}V${y1}Z"/>`;
+    });
+    const drawing = grid + labels + shapes;
+    this._barView = { periods, range, last, total, x0, slot, narrow: W < 380 };
+    if (animate || this._barDrawing !== drawing) {
+      this._barDrawing = drawing;
+      svg.innerHTML = drawing;
+    }
+    if (animate || !this._barred) {
+      this._barred = true;
+      svg.classList.remove('new');
+      svg.getBoundingClientRect();
+      svg.classList.add('new');
+      clearTimeout(this._growing);
+      this._growing = setTimeout(() => svg.classList.remove('new'), 900);
+    }
+    plot.setAttribute('aria-label', `Litres used, ${{ Day: 'today by hour', Week: 'last 7 days', Month: 'last 30 days', Year: 'last 12 months' }[range]}. Total ${fmtTotal(total)}. Use the arrow keys to read each bar.`);
+    this._pickBar();
+  }
+
+  // One temperature as a line.
+  _line(panel, animate = false) {
+    if (!this._hass || !panel) return;
+    const { plot, range, e } = panel;
+    const svg = plot.querySelector('svg');
+    const W = plot.clientWidth;
+    const H = plot.clientHeight;
+    if (W < 50 || H < 30) return;
+    const now = Date.now() / 1000;
+    const { days, seconds } = SPANS[range];
+    const from = now - days * 86400;
+    const have = this._averages[range] || {};
+    const kept = (have.rows && have.rows[e]) || [];
+    const start = kept.length ? kept[0].t - seconds / 2 : now;
+    const points = [...averages(((this._seed && this._seed[e]) || []).filter((p) => p.t < start), seconds), ...kept].filter((p) => p.t >= from && p.t <= now);
+    const s = this._hass.states[e];
+    const online = this._hass.states[panel.online];
+    const live = s && online && online.state === 'on' ? parseFloat(s.state) : NaN;
+    // Not next to whole-day averages, where it would look like a jump.
+    if (Number.isFinite(live) && range !== 'Year') points.push({ t: now, v: live });
+    if (!have.rows || points.length < 2) {
+      panel.view = null;
+      svg.innerHTML = `<text class="none" x="${W / 2}" y="${H / 2}">${have.failed ? 'Could not load the history' : have.rows ? 'No readings yet' : 'Loading'}</text>`;
+      this._pickTemp(panel);
+      return;
+    }
+    const segments = [];
+    points.forEach((p, i) => { if (!i || p.t - points[i - 1].t > seconds * 3.5) segments.push([]); segments[segments.length - 1].push(p); });
+    const values = points.map((p) => p.v);
+    const [low, high] = [Math.min(...values), Math.max(...values)];
+    const [x0, x1, y0, y1] = [34, W - 6, 6, H - 17];
+    const lines = Math.max(1, Math.min(4, Math.floor((y1 - y0) / 24)));
+    const pad = Math.max(1, (high - low) * 0.08);
+    const [min, max] = [low - pad, high + pad];
+    const step = [1, 2, 5, 10, 20, 50].find((n) => Math.floor(max / n) - Math.ceil(min / n) < lines) || 100;
+    const X = (t) => x0 + ((t - from) / (now - from)) * (x1 - x0);
+    const Y = (v) => y1 - ((v - min) / (max - min)) * (y1 - y0);
+    let grid = '';
+    for (let v = Math.ceil(min / step) * step; v <= max; v += step) grid += `<path class="gl" d="M${x0} ${Y(v)}H${x1}"/><text class="ax" text-anchor="end" x="${x0 - 6}" y="${Y(v) + 4}">${String(v).replace('-', '−')}°</text>`;
+    // Labels on round hours, or where a day or month begins.
+    let marks = this._periods(range, now);
+    if (range === 'Day') marks = [...marks.map((p) => ({ from: p.from - 86400 })), ...marks];
+    const gap = ((marks[1].from - marks[0].from) / (now - from)) * (x1 - x0);
+    const every = [1, 2, 3, 4, 5, 6, 12].find((n) => gap * n >= (range === 'Day' ? 46 : 32)) || 12;
+    let labels = '';
+    marks.forEach((p, i) => {
+      const x = X(p.from);
+      if ((marks.length - i) % every || x < x0 + 10 || x > x1 - 14) return;
+      labels += `<text class="ax" text-anchor="middle" x="${x.toFixed(1)}" y="${H - 2}">${this._barName(p, range, true)}</text>`;
+    });
+    // Say why the left side is empty while the history is still short.
+    const first = X(points[0].t);
+    const note = first - x0 > 130 ? `<text class="none" x="${(x0 + first) / 2}" y="${(y0 + y1) / 2 + 4}">No data before ${this._time(points[0].t, { day: 'numeric', month: 'short' })}</text>` : '';
+    const end = points[points.length - 1];
+    svg.innerHTML = `${grid}${labels}${note}
+      ${segments.map((g) => `<path class="ln" pathLength="1" d="${g.map((p, i) => `${i ? 'L' : 'M'}${X(p.t).toFixed(1)} ${Y(p.v).toFixed(1)}`).join('')}"/>`).join('')}
+      <circle class="dot" cx="${X(end.t)}" cy="${Y(end.v)}" r="4.5"/><g class="cur"></g>`;
+    panel.view = { points, X, Y, x0, x1, y0, y1, low, high, narrow: W < 400, tight: W < 310 };
+    panel.box.classList.toggle('narrow', W < 400);
+    if (animate || !panel.drawn) {
+      panel.drawn = true;
+      svg.classList.remove('new');
+      svg.getBoundingClientRect();
+      svg.classList.add('new');
+      clearTimeout(panel.drawing);
+      panel.drawing = setTimeout(() => svg.classList.remove('new'), 1700);
+    }
+    plot.setAttribute('aria-label', `${panel.name} temperature, ${{ Day: 'last 24 hours', Week: 'last 7 days', Month: 'last 30 days', Year: 'last 12 months' }[range]}. Lowest ${low.toFixed(1)}, highest ${high.toFixed(1)}, now ${end.v.toFixed(1)} degrees. Use the arrow keys to read values.`);
+    this._pickTemp(panel);
+  }
+
+  // The lowest and highest temperature, or the value being pointed at.
+  _pickTemp(panel) {
+    const read = panel.box.querySelector('.read');
+    const cur = panel.box.querySelector('.cur');
+    const v = panel.view;
+    if (!v) { read.textContent = ''; return; }
+    const deg = (n) => n.toFixed(1).replace('-', '−');
+    if (panel.hover === null) {
+      cur.innerHTML = '';
+      read.textContent = v.narrow ? `${v.tight ? Math.round(v.low) : deg(v.low)} to ${v.tight ? Math.round(v.high) : deg(v.high)}°`.replace(/-/g, '−') : `Low ${deg(v.low)}° · High ${deg(v.high)}°`;
+      return;
+    }
+    const p = v.points.reduce((a, b) => (Math.abs(v.X(b.t) - panel.hover) < Math.abs(v.X(a.t) - panel.hover) ? b : a));
+    const clock = { hour: '2-digit', minute: '2-digit' };
+    const date = { day: 'numeric', month: 'short' };
+    const when = this._time(p.t, { Day: clock, Week: { weekday: 'short', ...clock }, Month: v.narrow ? date : { ...date, ...clock }, Year: date }[panel.range]);
+    cur.innerHTML = `<path class="cross" d="M${v.X(p.t)} ${v.y0}V${v.y1}"/><circle class="dot" cx="${v.X(p.t)}" cy="${v.Y(p.v)}" r="4.5"/>`;
+    read.innerHTML = `<b>${deg(p.v)}°</b> · ${when}`;
+  }
+
+  _barName(p, range, short) {
+    const f = (o) => new Intl.DateTimeFormat((this._hass.locale || {}).language, { ...o, timeZone: this._hass.config && this._hass.config.time_zone }).format((p.from + 60) * 1000);
+    if (range === 'Day') { const h = this._local(p.from + 60).hour; return short ? `${h}:00` : `${h}:00 to ${(h + 1) % 24}:00`; }
+    if (range === 'Year') return f({ month: short ? 'short' : 'long' });
+    if (range === 'Month' && short) return f({ day: 'numeric' });
+    return short ? f({ weekday: 'short' }) : f({ weekday: 'short', day: 'numeric', month: 'short' });
+  }
+
+  // The total, or the value of the bar being pointed at.
+  _pickBar() {
+    const read = this.shadowRoot.getElementById('useRead');
+    const svg = this.shadowRoot.querySelector('#usePlot svg');
+    const v = this._barView;
+    const p = v && this._bar !== null && this._bar !== undefined ? v.periods[this._bar] : null;
+    svg.classList.toggle('pick1', !!p);
+    for (const b of svg.querySelectorAll('.br')) b.classList.toggle('at', Number(b.dataset.i) === this._bar);
+    if (!v) read.textContent = '';
+    else if (!p) read.textContent = `${v.narrow ? '' : 'Total '}${fmtTotal(v.total)}`;
+    else read.innerHTML = `<b>${fmtTotal(p.used)}</b> · ${this._barName(p, v.range, v.narrow && (v.range === 'Day' || v.range === 'Year'))}${p.part ? (v.narrow ? ' · part' : ' · data missing') : ''}`;
+  }
+
+  // Average temperatures for the ranges on show, refreshed when a new average is due.
+  async _loadTemps() {
+    if (!this._hass) return;
+    const ids = TEMPS.map(({ e }) => e);
+    const now = Date.now() / 1000;
+    if (!this._seed && now < KEPT_SINCE + 2 * 86400) {
+      this._seed = {};
+      this._hass.callWS({
+        type: 'history/history_during_period', start_time: new Date((now - 48 * 3600) * 1000).toISOString(), entity_ids: ids,
+        minimal_response: true, no_attributes: true, significant_changes_only: false,
+      }).then((res) => {
+        for (const id of ids) this._seed[id] = averages((res[id] || []).map((p) => ({ t: p.lu ?? p.lc, v: parseFloat(p.s) })).filter((p) => Number.isFinite(p.v)), 5 * MIN);
+        for (const p of this._panels) this._line(p);
+      }).catch((err) => { this._seed = null; console.warn('water-dashboard: could not read temperatures', err); });
+    }
+    for (const range of new Set(this._panels.map((p) => p.range))) {
+      const { days, period, seconds } = SPANS[range];
+      const due = Math.floor(now / Math.min(seconds, 3600));
+      const have = this._averages[range] || (this._averages[range] = {});
+      if (have.due === due || have.loading) continue;
+      have.loading = true;
+      this._hass.callWS({
+        type: 'recorder/statistics_during_period', statistic_ids: ids, period, types: ['mean'],
+        start_time: new Date((now - days * 86400) * 1000).toISOString(),
+      }).then((res) => {
+        have.rows = Object.fromEntries(ids.map((id) => [id, (res[id] || []).filter((p) => Number.isFinite(p.mean)).map((p) => ({ t: (p.start + p.end) / 2000, v: p.mean }))]));
+        have.due = due;
+        have.failed = false;
+      }).catch((err) => { have.failed = true; console.warn('water-dashboard: could not read temperature averages', err); })
+        .then(() => { have.loading = false; for (const p of this._panels) if (p.range === range) this._line(p); });
+    }
   }
 
   async _set(id, value) {
@@ -566,6 +1095,7 @@ export class WaterDashboardCard extends Base {
   _render() {
     if (!this._hass || !this.shadowRoot) return;
     this._controls();
+    this._temps();
     const $ = (q) => this.shadowRoot.querySelector(q);
     const text = (el, t) => { if (el.textContent !== t) el.textContent = t; };
     const g = this._geometry();
@@ -623,7 +1153,13 @@ export class WaterDashboardCard extends Base {
     };
     const every = this._n('interval', 10);
     rate('.rate.down', flow.down, flow.down > 0, every === 1 ? 'L/min' : `L/${every}min`);
-    rate('.rate.up', flow.up, flow.up > 0, flow.mode === 'filling' && flow.up === null ? 'L/min · measuring' : 'L/min');
+    rate('.rate.up', flow.up, flow.up > 0, 'L/min');
+
+    this._past = this._history(g, heights);
+    const totals = this._totals(this._past, now);
+    for (const [sel, kind] of [['.rate.down', 'used'], ['.rate.up', 'filled']]) {
+      $(sel).querySelectorAll('.sums strong').forEach((el, i) => text(el, fmtTotal(totals[i] && totals[i][kind])));
+    }
 
     /* Pump, well, recovery */
     const stat = (id, state, label) => { const el = $(id); el.dataset.s = state; text(el.querySelector('em'), label); };
@@ -651,6 +1187,8 @@ export class WaterDashboardCard extends Base {
     this._drawTank(g, start, stop);
     this._moveTo(g, h === null ? 0 : Math.min(h, g.full));
     this._chart();
+    this._bars();
+    for (const p of this._panels) this._line(p);
   }
 
   // Water height for every recorded reading. null marks a time without data.
@@ -658,10 +1196,10 @@ export class WaterDashboardCard extends Base {
     return this._levels.map((p) => { const d = parseFloat(p.v); return { t: p.t, v: Number.isFinite(d) ? Math.max(0, g.height - d) : null }; });
   }
 
+  // All times on the page are 24-hour times at the tank, wherever the dashboard is opened.
   _time(t, options) {
     const { locale = {}, config = {} } = this._hass;
-    const hour12 = { 12: true, 24: false }[locale.time_format];
-    return new Intl.DateTimeFormat(locale.language, { ...options, ...(options.hour && hour12 !== undefined ? { hour12 } : {}), timeZone: locale.time_zone === 'server' ? config.time_zone : undefined }).format(t * 1000);
+    return new Intl.DateTimeFormat(locale.language, { ...options, ...(options.hour ? { hourCycle: 'h23' } : {}), timeZone: config.time_zone }).format(t * 1000);
   }
 
   _chart(animate = false) {
@@ -708,7 +1246,7 @@ export class WaterDashboardCard extends Base {
       if (local % every !== 0 || this._hour(t - 1) === local) continue;
       const x = X(t);
       if (x < x0 + 14 || x > x1 - 14) continue;
-      labels += `<text class="ax" text-anchor="middle" x="${x}" y="${H - 2}">${local === 0 ? this._time(t, { weekday: 'short' }) : this._time(t, { hour: '2-digit', minute: '2-digit' })}</text>`;
+      labels += `<text class="ax" text-anchor="middle" x="${x}" y="${H - 2}">${local === 0 ? this._time(t, { weekday: 'short' }) : `${local}:00`}</text>`;
     }
     const line = (s) => s.map((p, i) => `${i ? 'L' : 'M'}${X(p.t).toFixed(1)} ${Y(p.v).toFixed(1)}`).join('');
     const end = all[all.length - 1];
@@ -729,8 +1267,8 @@ export class WaterDashboardCard extends Base {
   }
 
   _hour(t) {
-    const { locale = {}, config = {} } = this._hass;
-    return Number(new Intl.DateTimeFormat('en-GB', { hour: '2-digit', hourCycle: 'h23', timeZone: locale.time_zone === 'server' ? config.time_zone : undefined }).format(t * 1000));
+    const { config = {} } = this._hass;
+    return Number(new Intl.DateTimeFormat('en-GB', { hour: '2-digit', hourCycle: 'h23', timeZone: config.time_zone }).format(t * 1000));
   }
 
   // The crosshair, and the value under it in the graph's header.

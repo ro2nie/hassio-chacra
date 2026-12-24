@@ -8,6 +8,13 @@ default_config:
 homeassistant:
   allowlist_external_dirs:
     - /config
+  # Marks both temperatures as measurements, so Home Assistant keeps hourly averages of them for good instead of
+  # 2 days. The Water dashboard's temperature graphs need this. It works after "Reload Core configuration".
+  customize:
+    sensor.water_well_temperature:
+      state_class: measurement
+    sensor.water_tank_temperature:
+      state_class: measurement
 
 # Water dashboard in the left pane. The old one (Overview > Water System) is still managed from the UI.
 # loader.js always loads the newest water-dashboard.js, so changes to the card need no restart.
