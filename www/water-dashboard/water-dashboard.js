@@ -618,10 +618,10 @@ export class WaterDashboardCard extends Base {
       const space = full - (parseFloat(getComputedStyle(root).paddingBottom) || 0);
       const portrait = full >= this.clientWidth;
       const chart = Math.round(portrait ? Math.max(118, Math.min(180, space * 0.16)) : Math.max(112, Math.min(200, space * 0.185)));
-      // Rows of graphs share the screen when there is room. The others go just below.
+      // Rows of graphs share the screen when there is room. The others go just below, on phones all of them, so the tank stays big.
       // Two by two. On upright screens the first two are full width, and on phones all four.
       const rows = !portrait ? 2 : this.clientWidth > 560 ? 3 : 4;
-      let shown = rows;
+      let shown = rows === 4 ? 0 : rows;
       while (shown > 0 && space - shown * chart < (!portrait ? 400 : this.clientWidth > 560 ? 720 : 560)) shown--;
       const rest = space - shown * chart;
       root.classList.toggle('below', shown < rows);
