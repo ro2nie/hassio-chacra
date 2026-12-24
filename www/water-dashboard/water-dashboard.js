@@ -1196,11 +1196,10 @@ export class WaterDashboardCard extends Base {
     return this._levels.map((p) => { const d = parseFloat(p.v); return { t: p.t, v: Number.isFinite(d) ? Math.max(0, g.height - d) : null }; });
   }
 
-  // All times on the page are those at the tank, wherever the dashboard is opened.
+  // All times on the page are 24-hour times at the tank, wherever the dashboard is opened.
   _time(t, options) {
     const { locale = {}, config = {} } = this._hass;
-    const hour12 = { 12: true, 24: false }[locale.time_format];
-    return new Intl.DateTimeFormat(locale.language, { ...options, ...(options.hour && hour12 !== undefined ? { hour12 } : {}), timeZone: config.time_zone }).format(t * 1000);
+    return new Intl.DateTimeFormat(locale.language, { ...options, ...(options.hour ? { hourCycle: 'h23' } : {}), timeZone: config.time_zone }).format(t * 1000);
   }
 
   _chart(animate = false) {
@@ -1247,7 +1246,7 @@ export class WaterDashboardCard extends Base {
       if (local % every !== 0 || this._hour(t - 1) === local) continue;
       const x = X(t);
       if (x < x0 + 14 || x > x1 - 14) continue;
-      labels += `<text class="ax" text-anchor="middle" x="${x}" y="${H - 2}">${local === 0 ? this._time(t, { weekday: 'short' }) : this._time(t, { hour: '2-digit', minute: '2-digit' })}</text>`;
+      labels += `<text class="ax" text-anchor="middle" x="${x}" y="${H - 2}">${local === 0 ? this._time(t, { weekday: 'short' }) : `${local}:00`}</text>`;
     }
     const line = (s) => s.map((p, i) => `${i ? 'L' : 'M'}${X(p.t).toFixed(1)} ${Y(p.v).toFixed(1)}`).join('');
     const end = all[all.length - 1];
