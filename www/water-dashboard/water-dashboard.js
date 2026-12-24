@@ -332,8 +332,8 @@ option{color:var(--txt);background:var(--card)}
 select:focus-visible,.sw:focus-visible{outline:2px solid var(--blue);outline-offset:-3px}
 .busy{opacity:.55}:disabled{opacity:.4;cursor:default}
 
-.hist{flex:none;width:100%;height:var(--ch,130px);max-width:1240px;margin:0 auto;padding:0 clamp(10px,2cqw,24px) clamp(8px,1.4cqh,14px)}
-.hist .box{height:100%;display:flex;flex-direction:column;padding:8px 14px 6px}
+.hist{flex:none;width:100%;height:var(--ch,130px);display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:clamp(6px,1.6cqh,14px);max-width:1240px;margin:0 auto;padding:0 clamp(10px,2cqw,24px) clamp(8px,1.4cqh,14px)}
+.hist .box{min-height:0;display:flex;flex-direction:column;padding:8px 14px 6px}
 .hbar{display:flex;align-items:center;gap:12px;font-size:13px;color:var(--sub);white-space:nowrap}
 .hbar .name{font-size:14px;font-weight:500}
 .hbar .read{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
@@ -353,6 +353,10 @@ select:focus-visible,.sw:focus-visible{outline:2px solid var(--blue);outline-off
 .dot{fill:var(--blue);stroke:var(--card);stroke-width:2}
 .cross{stroke:var(--sub);stroke-width:1}
 .none{font-size:13px;fill:var(--sub);text-anchor:middle}
+.br{fill:var(--amber)}.br.part{fill-opacity:.35;stroke:var(--amber);stroke-dasharray:3 3}
+.pick1 .br{opacity:.4}.pick1 .br.at{opacity:1}
+.new .br{transform-box:fill-box;transform-origin:bottom;animation:grow .7s cubic-bezier(.2,.7,.2,1) backwards}
+@keyframes grow{from{transform:scaleY(0)}}
 @keyframes draw{from{stroke-dashoffset:1}to{stroke-dashoffset:0}}
 @keyframes fade{from{opacity:0}}
 
@@ -387,7 +391,7 @@ select:focus-visible,.sw:focus-visible{outline:2px solid var(--blue);outline-off
 @keyframes drop{0%{transform:translateY(0);opacity:1}100%{transform:translateY(30px);opacity:0}}
 
 @container (orientation:portrait){
-  .hist{max-width:680px;padding-inline:clamp(10px,3cqw,24px)}
+  .hist{height:calc(var(--ch,130px)*2);grid-template:repeat(2,minmax(0,1fr))/minmax(0,1fr);gap:clamp(6px,1cqh,12px);max-width:680px;padding-inline:clamp(10px,3cqw,24px)}
   .grid{max-width:680px;grid-template:"head" auto "tank" minmax(0,1fr) "flow" auto "stat" auto "ctl" auto / minmax(0,1fr);padding:clamp(6px,1.1cqh,16px) clamp(10px,3cqw,24px);gap:clamp(6px,1cqh,12px)}
   .head{text-align:center}.head h1{font-size:clamp(18px,2.9cqh,32px)}.head p{font-size:clamp(13px,1.8cqh,17px)}
   .rate{padding:clamp(6px,1cqh,13px) clamp(10px,2.8cqw,20px)}
@@ -402,12 +406,15 @@ select:focus-visible,.sw:focus-visible{outline:2px solid var(--blue);outline-off
 }
 @container (orientation:landscape) and (max-width:720px){.ctl{grid-template-columns:repeat(3,minmax(0,1fr))}.row:first-child{grid-column:span 3}.row{min-height:38px}.sw{height:38px}}
 @container (max-height:800px) and (orientation:portrait) and (max-width:560px){.arrow{width:22px;height:22px}.rate .top{gap:6px;font-size:13.5px}.unit{font-size:12px}.amount{gap:.3em}}
+@container (max-width:900px){.seg button{padding:0 9px}.hist .box{padding-inline:10px}.hbar{gap:8px}}
+@container (max-width:700px){.seg button{padding:0 7px}}
 @media (prefers-reduced-motion:reduce){*,*::before{animation:none!important;transition:none!important}.sink,.bub,.drop{opacity:0}.rip{opacity:.4}}
 `;
 
 const ARROW = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v16M5 13l7 7 7-7"/></svg>';
 const ARROW_UP = ARROW.replace('M12 4v16M5 13l7 7 7-7', 'M12 20V4M5 11l7-7 7 7');
 
+const RANGES = ['Day', 'Week', 'Month', 'Year'];
 const SUMS = `<div class="sums"><div><span>Today</span><strong>–</strong></div><div><span>7 days</span><strong>–</strong></div><div><span>30 days</span><strong>–</strong></div></div>`;
 
 const TEMPLATE = `<style>${STYLE}</style>
@@ -471,6 +478,10 @@ const TEMPLATE = `<style>${STYLE}</style>
   <div class="hbar"><button class="name" data-e="${E.percentage}">Level</button><span class="read"></span>
     <div class="seg" role="group" aria-label="Time range"><button data-h="24" aria-pressed="true">24 h</button><button data-h="48" aria-pressed="false">2 days</button></div></div>
   <div class="plot" tabindex="0" role="img"><svg></svg></div>
+</div><div class="box">
+  <div class="hbar"><button class="name" data-e="${E.volume}">Used</button><span class="read" id="useRead"></span>
+    <div class="seg" role="group" aria-label="Period">${RANGES.map((n) => `<button data-r="${n}" aria-pressed="${n === 'Week'}">${n}</button>`).join('')}</div></div>
+  <div class="plot" id="usePlot" tabindex="0" role="img"><svg></svg></div>
 </div></div></div>`;
 
 const Base = typeof HTMLElement === 'undefined' ? class {} : HTMLElement;
@@ -491,9 +502,9 @@ export class WaterDashboardCard extends Base {
       for (const sw of this.shadowRoot.querySelectorAll('.sw')) sw.addEventListener('click', () => this._set(sw.id, sw.getAttribute('aria-checked') === 'true' ? 'off' : 'on'));
       this._pending = {};
       this._hours = 24;
-      for (const b of this.shadowRoot.querySelectorAll('.seg button')) b.addEventListener('click', () => {
+      for (const b of this.shadowRoot.querySelectorAll('[data-h]')) b.addEventListener('click', () => {
         this._hours = Number(b.dataset.h);
-        for (const o of this.shadowRoot.querySelectorAll('.seg button')) o.setAttribute('aria-pressed', String(o === b));
+        for (const o of this.shadowRoot.querySelectorAll('[data-h]')) o.setAttribute('aria-pressed', String(o === b));
         this._hover = null;
         this._chart(true);
       });
@@ -514,6 +525,31 @@ export class WaterDashboardCard extends Base {
       });
       this._levels = [];
       this._pumps = [];
+      this._range = 'Week';
+      for (const b of this.shadowRoot.querySelectorAll('[data-r]')) b.addEventListener('click', () => {
+        this._range = b.dataset.r;
+        for (const o of this.shadowRoot.querySelectorAll('[data-r]')) o.setAttribute('aria-pressed', String(o === b));
+        this._bar = null;
+        this._loadMeter();
+        this._bars(true);
+      });
+      const bars = this.shadowRoot.getElementById('usePlot');
+      const pick = (i) => { if (this._bar !== i) { this._bar = i; this._pickBar(); } };
+      const aim = (ev) => {
+        const v = this._barView;
+        if (v) pick(Math.max(0, Math.min(v.last, Math.floor((ev.clientX - bars.getBoundingClientRect().left - v.x0) / v.slot))));
+      };
+      bars.addEventListener('pointermove', aim);
+      bars.addEventListener('pointerdown', aim);
+      // After a tap the bar stays selected, so its value can be read.
+      bars.addEventListener('pointerleave', (ev) => { if (ev.pointerType !== 'touch') pick(null); });
+      bars.addEventListener('blur', () => pick(null));
+      bars.addEventListener('keydown', (ev) => {
+        const step = { ArrowLeft: -1, ArrowRight: 1 }[ev.key];
+        if (!step || !this._barView) return;
+        ev.preventDefault();
+        pick(Math.max(0, Math.min(this._barView.last, (this._bar ?? this._barView.last + 1) + step)));
+      });
     }
     this._fit = () => {
       // Position on an unscrolled page, whichever element does the scrolling.
@@ -525,18 +561,22 @@ export class WaterDashboardCard extends Base {
       const space = full - (parseFloat(getComputedStyle(root).paddingBottom) || 0);
       const portrait = full >= this.clientWidth;
       const chart = Math.round(portrait ? Math.max(118, Math.min(180, space * 0.16)) : Math.max(128, Math.min(200, space * 0.21)));
-      // The graph shares the screen when there is room. On small phones it goes just below.
-      const below = space - chart < (portrait ? 560 : 400);
-      const rest = below ? space : space - chart;
-      root.classList.toggle('below', below);
+      // The graphs share the screen when there is room. On phones they go just below.
+      // Side by side they need one row, and on upright screens two, of which the second can go below by itself.
+      const rows = portrait ? 2 : 1;
+      let shown = rows;
+      while (shown > 0 && space - shown * chart < (portrait ? 560 : 400)) shown--;
+      const rest = space - shown * chart;
+      root.classList.toggle('below', shown < rows);
       this.style.setProperty('--h', `${full}px`);
       this.style.setProperty('--ch', `${chart}px`);
       this.style.setProperty('--gh', `${Math.floor(portrait ? rest : Math.min(rest, Math.max(440, space * 0.62)))}px`);
-      this.style.setProperty('--below', below ? `${chart}px` : '0px');
+      this.style.setProperty('--below', `${(rows - shown) * chart}px`);
       // Keep the tank's small labels at a readable size, however small the drawing gets.
       const tank = this.shadowRoot.querySelector('.tank');
       const scale = Math.min(tank.clientWidth / 392, tank.clientHeight / 408) || 1;
       this._chart();
+      this._bars();
       this.style.setProperty('--lbl', `${Math.max(14, Math.min(22, 11.5 / scale))}px`);
     };
     this._onVisible = () => { if (!document.hidden) { this._fit(); this._load(); } };
@@ -632,34 +672,71 @@ export class WaterDashboardCard extends Base {
     this._loadMeter();
   }
 
-  // Hourly statistics for the 7 and 30 day totals. They only change once an hour.
+  // Hourly statistics for everything older than two days. They only change once an hour, and a whole year is only
+  // fetched when the year is on show.
   async _loadMeter() {
-    const hour = Math.floor(Date.now() / 3600000) * 3600;
-    if (this._meterHour === hour || this._meterLoading) return;
+    if (!this._hass) return;
+    const now = Date.now() / 1000;
+    const hour = Math.floor(now / 3600) * 3600;
+    const from = this._range === 'Year' ? this._periods('Year', now)[0].from - 3600 : hour - 31 * 86400;
+    if (this._meterLoading || (this._meterHour === hour && this._meter.from <= from)) return;
     this._meterLoading = true;
+    this._meterFailed = false;
     // The readings of the last two days take over here. The margin keeps this inside them until the next hour.
     const joint = hour - 46 * 3600;
     try {
       const res = await this._hass.callWS({
         type: 'recorder/statistics_during_period', statistic_ids: [METER], period: 'hour', types: ['sum'],
-        start_time: new Date((hour - 31 * 86400) * 1000).toISOString(), end_time: new Date(joint * 1000).toISOString(),
+        start_time: new Date(from * 1000).toISOString(), end_time: new Date(joint * 1000).toISOString(),
       });
       const rows = (res[METER] || []).filter((p) => Number.isFinite(p.sum)).map((p) => ({ t: p.start / 1000 + 3599, v: p.sum }));
-      this._meter = { joint, rows };
+      this._meter = { joint, rows, from };
       this._meterHour = hour;
     } catch (err) {
+      this._meterFailed = true;
       console.warn('water-dashboard: could not read statistics', err);
     }
     this._meterLoading = false;
     this._rebuilt = null;
     this._render();
+    // The year may have been chosen while the shorter period was loading.
+    if (!this._meterFailed && this._range === 'Year') this._loadMeter();
   }
 
-  // Litres used and filled today and in the last 7 and 30 days. null = not known.
-  _totals(g, heights, now) {
-    // "Today" starts at midnight where the tank is, wherever the dashboard is opened.
-    const clock = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: this._hass.config && this._hass.config.time_zone }).format(now * 1000).split(':').map(Number);
-    const starts = [now - clock[0] * 3600 - clock[1] * 60 - clock[2], now - 7 * 86400, now - 30 * 86400];
+  // Date and time where the tank is, wherever the dashboard is opened.
+  _local(t) {
+    this._clock = this._clock || new Intl.DateTimeFormat('en-GB', { day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric', hourCycle: 'h23', timeZone: this._hass.config && this._hass.config.time_zone });
+    return Object.fromEntries(this._clock.formatToParts(t * 1000).map((p) => [p.type, Number(p.value)]));
+  }
+
+  _midnight(t) {
+    const into = (x) => { const c = this._local(x); return c.hour * 3600 + c.minute * 60 + c.second; };
+    const m = Math.floor(t) - into(t);
+    const off = into(m); // not 0 on the day the clocks change
+    return m - off + (off > 43200 ? 86400 : 0);
+  }
+
+  // The bars of a range, oldest first: [{from, to}] in seconds. All of them end with today.
+  _periods(range, now) {
+    const today = this._midnight(now);
+    const noon = 12 * 3600; // stepping by noons keeps clock changes from skipping a day
+    const starts = [];
+    if (range === 'Day') for (let i = 0; i <= 24; i++) starts.push(today + i * 3600);
+    else if (range === 'Year') {
+      let first = this._midnight(today + noon - (this._local(now).day - 1) * 86400);
+      starts.push(this._midnight(first + 32 * 86400));
+      starts[0] = this._midnight(starts[0] + noon - (this._local(starts[0] + noon).day - 1) * 86400);
+      for (let i = 0; i < 12; i++) {
+        starts.unshift(first);
+        const before = first - noon;
+        first = this._midnight(before - (this._local(before).day - 1) * 86400);
+      }
+    } else for (let i = range === 'Week' ? 6 : 29; i >= -1; i--) starts.push(this._midnight(today + noon - i * 86400));
+    return starts.slice(0, -1).map((from, i) => ({ from, to: starts[i + 1] }));
+  }
+
+  // All the water used and filled that is known about, as moves from waterMoves, and since when.
+  _history(g, heights) {
     let levels = heights;
     const key = JSON.stringify(g);
     if (this._meter && this._meter.rows.length && heights.length) {
@@ -669,12 +746,117 @@ export class WaterDashboardCard extends Base {
       if (!this._rebuilt || this._rebuilt.key !== key) this._rebuilt = { key, levels: rebuildLevels(g, rows, at) };
       levels = [...this._rebuilt.levels, { t: joint, v: at }, ...heights.filter((p) => p.t > joint)];
     }
-    const moves = waterMoves(g, levels);
-    return starts.map((start, i) => {
+    return { moves: waterMoves(g, levels), since: levels.length ? levels[0].t : Infinity };
+  }
+
+  // Litres used and filled today and in the last 7 and 30 days, today included. null = not known.
+  _totals({ moves, since }, now) {
+    return ['Day', 'Week', 'Month'].map((range, i) => {
+      const start = this._periods(range, now)[0].from;
       // Show nothing rather than a sum for only part of the period.
-      if (!levels.length || (i > 0 && levels[0].t > start + 6 * 3600)) return null;
+      if (since === Infinity || (i > 0 && since > start + 6 * 3600)) return null;
       return moves.reduce((sum, m) => (m.t >= start ? { used: sum.used + m.used, filled: sum.filled + m.filled } : sum), { used: 0, filled: 0 });
     });
+  }
+
+  // Litres used as bars: hours of today, the last 7 or 30 days, or the last 12 months.
+  _bars(animate = false) {
+    if (!this._hass || !this.shadowRoot || !this._past) return;
+    const plot = this.shadowRoot.getElementById('usePlot');
+    const svg = plot.querySelector('svg');
+    const W = plot.clientWidth;
+    const H = plot.clientHeight;
+    if (W < 50 || H < 30) return;
+    const now = Date.now() / 1000;
+    const range = this._range;
+    const periods = this._periods(range, now);
+    const { moves, since } = this._past;
+    const ready = range === 'Day' ? since !== Infinity : this._meter && this._meter.from <= periods[0].from;
+    if (!ready) {
+      this._barView = null;
+      svg.innerHTML = `<text class="none" x="${W / 2}" y="${H / 2}">${this._meterFailed || this._historyFailed ? 'Could not load the history' : 'Loading'}</text>`;
+      this._pickBar();
+      return;
+    }
+    const readings = this._meter && this._meter.rows.length ? this._meter.joint : since;
+    for (const p of periods) { p.used = 0; p.known = Math.max(0, Math.min(p.to, now) - Math.max(p.from, readings)); }
+    const add = (list, each) => {
+      let i = 0;
+      for (const x of list) {
+        while (i < periods.length && x.t >= periods[i].to) i++;
+        if (i === periods.length) break;
+        if (x.t >= periods[i].from) each(periods[i], x);
+      }
+    };
+    add(moves, (p, m) => { p.used += m.used; });
+    if (this._meter) add(this._meter.rows, (p) => { p.known += 3600; });
+    for (const p of periods) p.part = p.from < now && p.known < 0.9 * (Math.min(p.to, now) - p.from) - 3600;
+    const last = periods.filter((p) => p.from <= now).length - 1;
+    const total = periods.reduce((sum, p) => sum + p.used, 0);
+
+    const x0 = 42;
+    const x1 = W - 4;
+    const y0 = 6;
+    const y1 = H - 17;
+    const top = Math.max(10, ...periods.map((p) => p.used));
+    const lines = Math.max(1, Math.min(4, Math.floor((y1 - y0) / 24)));
+    let step = 1;
+    for (let k = 0; step * lines < top; k++) step = [1, 2, 5][k % 3] * 10 ** Math.floor(k / 3);
+    const max = Math.ceil(top / step) * step;
+    const slot = (x1 - x0) / periods.length;
+    const width = Math.min(28, Math.max(2, slot - Math.max(2, slot * 0.25)));
+    const Y = (v) => y1 - (v / max) * (y1 - y0);
+    let grid = '';
+    for (let v = 0; v <= max; v += step) grid += `<path class="gl" d="M${x0} ${Y(v)}H${x1}"/><text class="ax" text-anchor="end" x="${x0 - 6}" y="${Y(v) + 4}">${fmt(v)}</text>`;
+    const every = [1, 2, 3, 4, 5, 6, 12].find((n) => slot * n >= (range === 'Day' ? 38 : range === 'Month' ? 24 : 30)) || 12;
+    let shapes = '';
+    let labels = '';
+    periods.forEach((p, i) => {
+      const mid = x0 + slot * (i + 0.5);
+      if (range === 'Day' ? i % every === 0 : (periods.length - 1 - i) % every === 0) labels += `<text class="ax" text-anchor="middle" x="${mid.toFixed(1)}" y="${H - 2}">${this._barName(p, range, true)}</text>`;
+      if (p.used <= 0) return;
+      const y = Math.min(Y(p.used), y1 - 1);
+      const r = Math.min(4, width / 2, y1 - y);
+      const [a, b] = [mid - width / 2, mid + width / 2];
+      shapes += `<path class="br${p.part ? ' part' : ''}" data-i="${i}" d="M${a.toFixed(1)} ${y1}V${(y + r).toFixed(1)}Q${a.toFixed(1)} ${y.toFixed(1)} ${(a + r).toFixed(1)} ${y.toFixed(1)}H${(b - r).toFixed(1)}Q${b.toFixed(1)} ${y.toFixed(1)} ${b.toFixed(1)} ${(y + r).toFixed(1)}V${y1}Z"/>`;
+    });
+    const drawing = grid + labels + shapes;
+    this._barView = { periods, range, last, total, x0, slot, narrow: W < 380 };
+    if (animate || this._barDrawing !== drawing) {
+      this._barDrawing = drawing;
+      svg.innerHTML = drawing;
+    }
+    if (animate || !this._barred) {
+      this._barred = true;
+      svg.classList.remove('new');
+      svg.getBoundingClientRect();
+      svg.classList.add('new');
+      clearTimeout(this._growing);
+      this._growing = setTimeout(() => svg.classList.remove('new'), 900);
+    }
+    plot.setAttribute('aria-label', `Litres used, ${{ Day: 'today by hour', Week: 'last 7 days', Month: 'last 30 days', Year: 'last 12 months' }[range]}. Total ${fmtTotal(total)}. Use the arrow keys to read each bar.`);
+    this._pickBar();
+  }
+
+  _barName(p, range, short) {
+    const f = (o) => new Intl.DateTimeFormat((this._hass.locale || {}).language, { ...o, timeZone: this._hass.config && this._hass.config.time_zone }).format((p.from + 60) * 1000);
+    if (range === 'Day') { const h = this._local(p.from + 60).hour; return short ? `${h}:00` : `${h}:00 to ${(h + 1) % 24}:00`; }
+    if (range === 'Year') return f({ month: short ? 'short' : 'long' });
+    if (range === 'Month' && short) return f({ day: 'numeric' });
+    return short ? f({ weekday: 'short' }) : f({ weekday: 'short', day: 'numeric', month: 'short' });
+  }
+
+  // The total, or the value of the bar being pointed at.
+  _pickBar() {
+    const read = this.shadowRoot.getElementById('useRead');
+    const svg = this.shadowRoot.querySelector('#usePlot svg');
+    const v = this._barView;
+    const p = v && this._bar !== null && this._bar !== undefined ? v.periods[this._bar] : null;
+    svg.classList.toggle('pick1', !!p);
+    for (const b of svg.querySelectorAll('.br')) b.classList.toggle('at', Number(b.dataset.i) === this._bar);
+    if (!v) read.textContent = '';
+    else if (!p) read.textContent = `${v.narrow ? '' : 'Total '}${fmtTotal(v.total)}`;
+    else read.innerHTML = `<b>${fmtTotal(p.used)}</b> · ${this._barName(p, v.range, v.narrow && (v.range === 'Day' || v.range === 'Year'))}${p.part ? (v.narrow ? ' · part' : ' · data missing') : ''}`;
   }
 
   async _set(id, value) {
@@ -789,7 +971,8 @@ export class WaterDashboardCard extends Base {
     rate('.rate.down', flow.down, flow.down > 0, every === 1 ? 'L/min' : `L/${every}min`);
     rate('.rate.up', flow.up, flow.up > 0, 'L/min');
 
-    const totals = this._totals(g, heights, now);
+    this._past = this._history(g, heights);
+    const totals = this._totals(this._past, now);
     for (const [sel, kind] of [['.rate.down', 'used'], ['.rate.up', 'filled']]) {
       $(sel).querySelectorAll('.sums strong').forEach((el, i) => text(el, fmtTotal(totals[i] && totals[i][kind])));
     }
@@ -820,6 +1003,7 @@ export class WaterDashboardCard extends Base {
     this._drawTank(g, start, stop);
     this._moveTo(g, h === null ? 0 : Math.min(h, g.full));
     this._chart();
+    this._bars();
   }
 
   // Water height for every recorded reading. null marks a time without data.
