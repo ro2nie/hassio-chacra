@@ -335,11 +335,13 @@ button:focus-visible{outline:2px solid var(--blue);outline-offset:3px}
 .stat span{display:block;color:var(--sub);font-size:clamp(12px,1.8cqh,14px)}
 .stat span b{font-weight:500;color:var(--txt);white-space:nowrap}
 .stat strong{display:flex;align-items:center;gap:.5em;margin-top:.1em;font-weight:500;font-size:clamp(14.5px,2.4cqh,19px);line-height:1.2}
+.stat span u{text-decoration:none}.short{display:none}
 .stat i{width:.5em;height:.5em;border-radius:50%;flex:none;background:var(--sub)}
 [data-s=ok] i{background:var(--green)}[data-s=run] i{background:var(--blue);animation:pulse 1.6s ease-in-out infinite}
 [data-s=warn] i{background:var(--amber)}[data-s=bad] i{background:var(--red)}
 .bar{height:4px;border-radius:2px;margin-top:.35em;background:color-mix(in srgb,var(--sub) 20%,transparent);overflow:hidden}
 .bar u{display:block;height:100%;border-radius:2px;background:var(--amber);transition:width 1s}
+[data-s=ok] .bar u{background:var(--green)}
 
 .ctl{grid-area:ctl;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:var(--line);overflow:hidden}
 .row{position:relative;display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0;min-height:clamp(44px,7.4cqh,58px);padding:4px 12px;background:var(--card)}
@@ -436,7 +438,7 @@ select:focus-visible,.sw:focus-visible{outline:2px solid var(--blue);outline-off
 @container (orientation:landscape) and (max-width:720px){.ctl{grid-template-columns:repeat(3,minmax(0,1fr))}.row:first-child{grid-column:span 3}.row{min-height:38px}.sw{height:38px}}
 @container (max-height:800px) and (orientation:portrait) and (max-width:560px){.arrow{width:22px;height:22px}.rate .top{gap:6px;font-size:13.5px}.unit{font-size:12px}.amount{gap:.3em}}
 @container (max-width:900px){.seg button{padding:0 9px}.hist .box{padding-inline:10px}.hbar{gap:8px}}
-@container (max-width:700px){.seg button{padding:0 7px}}
+@container (max-width:700px){.long{display:none}.short{display:inline}.seg button{padding:0 7px}}
 @media (prefers-reduced-motion:reduce){*,*::before{animation:none!important;transition:none!important}.sink,.bub,.drop{opacity:0}.rip{opacity:.4}}
 `;
 
@@ -497,7 +499,7 @@ const TEMPLATE = `<style>${STYLE}</style>
   <div class="box stat">
     <button id="pump" data-e="${E.pump}"><span>Pump</span><strong><i></i><em style="font-style:normal"></em></strong></button>
     <button id="well" data-e="${E.well}"><span>Well<b id="wellTemp"></b></span><strong><i></i><em style="font-style:normal"></em></strong></button>
-    <button id="rec" data-e="${E.countdown}"><span>Well recovery</span><strong><em style="font-style:normal"></em></strong><div class="bar"><u></u></div></button>
+    <button id="rec" data-e="${E.countdown}"><span><u class="long">Recovery countdown</u><u class="short">Countdown</u></span><strong><em style="font-style:normal"></em></strong><div class="bar"><u></u></div></button>
   </div>
   <div class="box ctl" role="group" aria-label="Controls">${CONTROLS.map(({ e, label }) => (e.startsWith('input_select.')
     ? `<div class="row sel"><label for="${e}">${label}</label><span class="pick"><select id="${e}"></select></span></div>`
@@ -1171,8 +1173,9 @@ export class WaterDashboardCard extends Base {
     else if (well === 'EMPTY') stat('#well', 'warn', 'Empty');
     else stat('#well', '', 'Unknown');
     const total = this._n('recoverTime', 120);
-    stat('#rec', '', wait === null || pumpOff ? 'Unknown' : wait > 0 ? duration(wait) : 'Ready');
-    $('.bar').style.display = wait > 0 && !pumpOff ? '' : 'none';
+    // Always a time, 0 min included, so the tile still reads as a countdown when the well has recovered.
+    stat('#rec', wait === 0 ? 'ok' : '', wait === null || pumpOff ? 'Unknown' : duration(wait));
+    $('.bar').style.display = wait === null || pumpOff ? 'none' : '';
     $('.bar u').style.width = `${Math.max(0, Math.min(100, 100 - ((wait || 0) / total) * 100))}%`;
 
     /* Tank */
